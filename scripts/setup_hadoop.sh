@@ -123,6 +123,10 @@ EOF
   <property><name>dfs.namenode.name.dir</name><value>file://$DATA_DIR/namenode</value></property>
   <property><name>dfs.datanode.data.dir</name><value>file://$DATA_DIR/datanode</value></property>
   <property><name>dfs.namenode.http-address</name><value>localhost:9870</value></property>
+  <!-- start-dfs.sh reaches the SecondaryNameNode by SSH to this host. Pinning it to localhost
+       keeps the from="127.0.0.1,..." restriction on the passwordless key working on cloud VMs,
+       where the hostname resolves to the private IP instead of a loopback address. -->
+  <property><name>dfs.namenode.secondary.http-address</name><value>localhost:9868</value></property>
 </configuration>
 EOF
 
