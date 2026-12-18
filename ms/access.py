@@ -24,7 +24,7 @@ TESTS = [
     ("ms_payroll", "salary column (column privilege)", "SELECT sum(amount) FROM emp_compensation", "ALLOW", None),
     ("ms_payroll", "payroll summary, small cells suppressed",
      "SELECT count(*) FROM v_payroll_summary", "ALLOW",
-          "SELECT coalesce(bool_and(total_pay IS NULL AND headcount IS NULL), true) FROM v_payroll_summary WHERE suppressed"),,
+          "SELECT coalesce(bool_and(total_pay IS NULL AND headcount IS NULL), true) FROM v_payroll_summary WHERE suppressed"),
     ("ms_payroll", "surnames", "SELECT last_name FROM per_personal LIMIT 1", "DENY", None),
     ("ms_payroll", "job position column (not granted)", "SELECT position FROM emp_job LIMIT 1", "DENY", None),
     ("ms_owner_mu", "own company rows only (RLS)", "SELECT count(*) FROM emp_job", "ALLOW",

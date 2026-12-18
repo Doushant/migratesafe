@@ -117,7 +117,7 @@ def cmd_approve(a):
         sys.exit(1)
     os.environ["MS_AUDIT_SERVICE"] = svc
     audit.SERVICE = svc
-    audit.log("batch_approved", a.batch_id, {})
+    audit.log("batch_approved", a.batch_id, {}, service=svc)
     print("Batch", a.batch_id, "approved by", svc)
 
 
