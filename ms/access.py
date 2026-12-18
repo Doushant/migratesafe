@@ -17,6 +17,8 @@ SERVICE = os.environ.get("MS_TESTER_SERVICE", "ms_tester")
 TESTS = [
     ("ms_consultant", "masked person view", "SELECT count(*) FROM v_person_masked", "ALLOW", None),
     ("ms_consultant", "real surnames", "SELECT last_name FROM per_personal LIMIT 1", "DENY", None),
+    ("ms_consultant", "usernames", "SELECT username FROM per_communication LIMIT 1", "DENY", None),
+    ("ms_payroll", "phone numbers", "SELECT phone_number_ct FROM per_communication LIMIT 1", "DENY", None),
     ("ms_consultant", "salaries", "SELECT amount FROM emp_compensation LIMIT 1", "DENY", None),
     ("ms_consultant", "bank details", "SELECT iban_ct FROM emp_payment_info LIMIT 1", "DENY", None),
     ("ms_payroll", "salary column (column privilege)", "SELECT sum(amount) FROM emp_compensation", "ALLOW", None),
