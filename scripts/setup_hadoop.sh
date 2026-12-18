@@ -71,8 +71,13 @@ install_hadoop() {
   ( cd "$tmp"
     wget --tries=5 --continue "$BASE_URL/hadoop-${HADOOP_VERSION}.tar.gz"
     wget --tries=5 "$BASE_URL/hadoop-${HADOOP_VERSION}.tar.gz.sha512"
-    sha512sum -c "hadoop-${HADOOP_VERSION}.tar.gz.sha512" \
+    # Apache's .sha512 file names the release-candidate file (hadoop-X-RC1.tar.gz), so
+    # `sha512sum -c` cannot find it; compare the 128-hex-digit hashes directly instead.
+    expected=$(grep -oE '[0-9a-fA-F]{128}' "hadoop-${HADOOP_VERSION}.tar.gz.sha512" | head -1 | tr 'A-F' 'a-f')
+    actual=$(sha512sum "hadoop-${HADOOP_VERSION}.tar.gz" | cut -d' ' -f1)
+    [ -n "$expected" ] && [ "$expected" = "$actual" ] \
       || die "Checksum mismatch - download is corrupt, nothing was installed."
+    echo "SHA-512 verified: ${actual:0:16}..."
     tar -xzf "hadoop-${HADOOP_VERSION}.tar.gz" )
   mv "$tmp/hadoop-${HADOOP_VERSION}" "$HADOOP_HOME"
   rm -rf "$tmp"
