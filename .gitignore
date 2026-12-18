@@ -1,0 +1,19 @@
+# never commit keys, data, secrets or environments
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.pem
+*.key
+*.wrapped.json
+kek_state.json
+.pgpass
+.pg_service.conf
+.migratesafe.env
+migratesafe-work/
+migratesafe-keys/
+*.csv
+!tests/**/*.csv
+spark-warehouse/
+metastore_db/
+derby.log

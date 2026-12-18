@@ -1,0 +1,3 @@
+# Azure deployment only (managed identity + Key Vault)
+azure-identity==1.19.0
+azure-keyvault-keys==4.10.0
