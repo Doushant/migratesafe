@@ -43,7 +43,7 @@ def reconcile(batch_dir, show=20):
     batch_dir = Path(batch_dir).resolve()
     ok, m, problems = verify_manifest(batch_dir, keys.verify_key())
     if not ok:
-        audit.log("recon_refused", m.get("batch_id"), {"problems": problems})
+        audit.log("recon_refused", m.get("batch_id"), {"problems": problems}, service=SERVICE)
         raise SystemExit("Manifest does not verify: " + "; ".join(problems))
     batch = m["batch_id"]
     row = db.query(SERVICE, "SELECT wrapped_dek, kek_id, merkle_root FROM mig_batch WHERE batch_id = :'b';",
@@ -111,5 +111,5 @@ def reconcile(batch_dir, show=20):
              "ch": len(changed), "tr": target_root, "rm": str(roots_match).lower(),
              "rep": json.dumps(report), "st": "reconciled" if passed else "failed"}, single_tx=True)
     audit.log("recon_pass" if passed else "recon_fail", batch,
-              {k: report[k] for k in ("missing", "extra", "changed", "undecryptable", "roots_match")})
+              {k: report[k] for k in ("missing", "extra", "changed", "undecryptable", "roots_match")}, service=SERVICE)
     return report

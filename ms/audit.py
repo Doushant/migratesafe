@@ -23,14 +23,14 @@ def spool_path():
     return Path(os.environ.get("MS_WORK", Path.home() / "migratesafe-work")) / "audit_spool.jsonl"
 
 
-def log(action, batch_id=None, details=None):
+def log(action, batch_id=None, details=None, service=SERVICE):
     if os.environ.get("MS_AUDIT") == "off":
         return "off"
     details = dict(details or {})
     try:
         if not db.available():
             raise db.DBError("psql not installed")
-        db.psql(SERVICE, "INSERT INTO audit_log(action, batch_id, details) "
+        db.psql(service, "INSERT INTO audit_log(action, batch_id, details) "
                          "VALUES (:'action', NULLIF(:'batch', ''), CAST(:'details' AS jsonb));",
                 {"action": action, "batch": batch_id or "", "details": json.dumps(details)})
         return "db"
