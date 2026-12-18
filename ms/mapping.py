@@ -13,8 +13,22 @@ Per row:
 
 Table-level rules applied by the engines before transform_row:
   - trim every value, exact-duplicate removal
-  - no overlapping validity periods per PERNR (the later row is quarantined)
+  - no overlapping validity periods per PERNR (per PERNR + subtype for PA0105;
+    the later row is quarantined)
+  - PA0105 usernames are unique across employees, ignoring case (every row that
+    shares a username with another employee is quarantined)
+
+Rules from SAP HCM -> Employee Central migration practice (owner's own rules):
+  - Name prefixes (van, van der, de, ten ...) that were typed into the surname
+    are moved to their own field, as Employee Central keeps them separately
+  - Phone numbers must carry the international country code (+230 ...); the
+    phone subtype is client-specific (often a custom 9xxx subtype), so it is a
+    setting: MS_PHONE_SUBTYPES, default 9002
+  - Usernames (IT0105 subtype 0001) must identify exactly one employee
+  - Pay amounts must lie in a plausible range (above 0, at most PAY_CEILING)
 """
+import os
+import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -33,9 +47,9 @@ TABLES = {
         "mandatory": ["BUKRS", "ORGEH", "PLANS"],
     },
     "PA0002": {
-        "source": ["PERNR", "BEGDA", "ENDDA", "NACHN", "VORNA", "GBDAT", "GESCH", "NATIO"],
+        "source": ["PERNR", "BEGDA", "ENDDA", "NACHN", "VORNA", "GBDAT", "GESCH", "NATIO", "VORSW"],
         "target": "per_personal",
-        "fields": ["last_name", "first_name", "date_of_birth", "gender", "nationality"],
+        "fields": ["last_name", "name_prefix", "first_name", "date_of_birth", "gender", "nationality"],
         "encrypted": [],
         "mandatory": ["NACHN", "VORNA", "GBDAT"],
     },
@@ -67,12 +81,36 @@ TABLES = {
         "encrypted": ["challenge_group", "degree_pct"],
         "mandatory": ["SBGRU", "SBPRZ"],
     },
+    "PA0105": {   # communication: subtype 0001 = system username, phone subtype per client
+        "source": ["PERNR", "BEGDA", "ENDDA", "SUBTY", "USRID"],
+        "target": "per_communication",
+        "fields": ["comm_type", "username", "phone_number"],
+        "encrypted": ["phone_number"],
+        "mandatory": ["SUBTY", "USRID"],
+        "period_key": ["PERNR", "SUBTY"],      # a username and a phone may share dates
+        "key_field": "comm_type",              # third part of the record key
+        "unique": {"SUBTY": "0001", "column": "USRID"},
+    },
 }
 
 GENDER = {"1": "M", "2": "F"}
 IBAN_LENGTH = {"MU": 30, "GB": 22, "FR": 27, "DE": 22}
 CURRENCIES = {"MUR", "GBP", "EUR"}
 TARGET_TABLES = {spec["target"]: it for it, spec in TABLES.items()}
+
+USERNAME_SUBTYPE = "0001"
+PHONE_SUBTYPES = {s.strip() for s in os.environ.get("MS_PHONE_SUBTYPES", "9002").split(",") if s.strip()}
+PHONE_E164 = re.compile(r"^\+[1-9][0-9]{6,14}$")      # ITU-T E.164: + country code + number, max 15 digits
+PAY_CEILING = Decimal("1000000.00")
+
+# Surname prefixes, longest first so "van der Berg" is not read as "van" + "der Berg".
+NAME_PREFIXES = sorted(["van der", "van den", "van de", "van", "von der", "von", "de la", "de",
+                        "den", "der", "ten", "ter"], key=len, reverse=True)
+
+
+def period_key(infotype):
+    """Columns that identify one effective-dated series (overlaps are checked within it)."""
+    return TABLES[infotype].get("period_key", ["PERNR"])
 
 
 def logical_columns(infotype):
@@ -119,9 +157,28 @@ def _money(value):
         d = Decimal(value)
     except (InvalidOperation, TypeError):
         return None
-    if d <= 0:
+    if not d.is_finite():
         return None
-    return f"{d.quantize(Decimal('0.01'))}"
+    return d.quantize(Decimal("0.01"))
+
+
+def split_name_prefix(surname):
+    """'van der Berg' -> ('van der', 'Berg'); 'Berg' -> (None, 'Berg'). Case-insensitive."""
+    low = surname.lower()
+    for p in NAME_PREFIXES:
+        if low.startswith(p + " ") and surname[len(p) + 1:].strip():
+            return p, surname[len(p) + 1:].strip()
+    return None, surname
+
+
+def normalise_phone(value):
+    """Remove spaces, dots, dashes and brackets; drop the '(0)' trunk digit written
+    inside international numbers; '00' international prefix -> '+'.
+    Returns the E.164 number, or None when the country code is missing."""
+    n = re.sub(r"[\s.\-()]", "", value.replace("(0)", ""))
+    if n.startswith("00"):
+        n = "+" + n[2:]
+    return n if PHONE_E164.match(n) else None
 
 
 # ---------------------------------------------------------------- per-row transform
@@ -148,7 +205,10 @@ def validate_and_map(infotype, row):
         dob = sap_date(row["GBDAT"])
         if dob is None:
             return None, "bad_birth_date"
-        out.update(last_name=row["NACHN"], first_name=row["VORNA"], date_of_birth=dob.isoformat(),
+        prefix, surname = split_name_prefix(row["NACHN"])
+        if row.get("VORSW"):                     # prefix already in its own SAP field: keep it
+            prefix, surname = row["VORSW"].lower(), row["NACHN"]
+        out.update(last_name=surname, name_prefix=prefix, first_name=row["VORNA"], date_of_birth=dob.isoformat(),
                    gender=GENDER.get(row.get("GESCH") or "", "U"),
                    nationality=(row.get("NATIO") or "").upper() or None)
     elif infotype == "PA0006":
@@ -158,6 +218,9 @@ def validate_and_map(infotype, row):
         amount = _money(row["BETRG"])
         if amount is None:
             return None, "bad_amount"
+        if not Decimal("0") < amount <= PAY_CEILING:
+            return None, "amount_out_of_range"
+        amount = f"{amount}"
         cur = row["WAERS"].upper()
         if cur not in CURRENCIES:
             return None, "bad_currency"
@@ -171,6 +234,17 @@ def validate_and_map(infotype, row):
         if not row["SBPRZ"].isdigit() or not 0 < int(row["SBPRZ"]) <= 100:
             return None, "bad_degree"
         out.update(challenge_group=row["SBGRU"], degree_pct=str(int(row["SBPRZ"])))
+    elif infotype == "PA0105":
+        sub = row["SUBTY"]
+        if sub == USERNAME_SUBTYPE:
+            out.update(comm_type="username", username=row["USRID"], phone_number=None)
+        elif sub in PHONE_SUBTYPES:
+            phone = normalise_phone(row["USRID"])
+            if phone is None:
+                return None, "phone_no_country_code"
+            out.update(comm_type="phone", username=None, phone_number=phone)
+        else:
+            return None, "unmapped_subtype"
     return out, None
 
 
@@ -183,10 +257,12 @@ class Context:
         self.hmac_key = hmac_key
 
 
-def transform_row(infotype, row, ctx, overlap=False):
+def transform_row(infotype, row, ctx, overlap=False, shared_username=False):
     """One source row -> ('ok', stored_record_dict, key, hash) or ('bad', reason)."""
     if overlap:
         return ("bad", "overlapping_period")
+    if shared_username:
+        return ("bad", "duplicate_username")
     mapped, reason = validate_and_map(infotype, row)
     if reason:
         return ("bad", reason)
@@ -204,7 +280,8 @@ def transform_row(infotype, row, ctx, overlap=False):
             stored[c] = logical.get(c)
     stored["rec_hash"] = h
     stored["batch_id"] = ctx.batch_id
-    return ("ok", stored, record_key(table, person_id, logical["start_date"]), h)
+    extra = logical.get(spec["key_field"]) if "key_field" in spec else None
+    return ("ok", stored, record_key(table, person_id, logical["start_date"], extra), h)
 
 
 def logical_from_stored(infotype, stored, dek):
@@ -221,24 +298,42 @@ def logical_from_stored(infotype, stored, dek):
     return out
 
 
-def overlap_flags(rows):
+def overlap_flags(rows, keys=("PERNR",)):
     """rows: list of dicts for ONE table, already trimmed and de-duplicated.
 
     Returns a list of booleans aligned with `rows`: True when the row starts on
-    or before the previous row (same PERNR) ends. Ordering = PERNR, BEGDA, ENDDA,
-    then every other column, so the result is deterministic and identical to the
-    Spark window in engine_spark.py.
+    or before the previous row of the same series (same `keys`, e.g. PERNR) ends.
+    Ordering = keys, BEGDA, ENDDA, then every other column, so the result is
+    deterministic and identical to the Spark window in engine_spark.py.
     """
     if not rows:
         return []
+    keys = list(keys)
     cols = list(rows[0].keys())
-    order_cols = ["PERNR", "BEGDA", "ENDDA"] + [c for c in cols if c not in ("PERNR", "BEGDA", "ENDDA")]
+    lead = keys + ["BEGDA", "ENDDA"]
+    order_cols = lead + [c for c in cols if c not in lead]
     idx = sorted(range(len(rows)), key=lambda i: tuple(rows[i][c] or "" for c in order_cols))
     flags = [False] * len(rows)
-    prev_pernr, prev_end = None, None
+    prev_series, prev_end = None, None
     for i in idx:
         r = rows[i]
-        if r["PERNR"] == prev_pernr and prev_end is not None and (r["BEGDA"] or "") <= prev_end:
+        series = tuple(r[k] for k in keys)
+        if series == prev_series and prev_end is not None and (r["BEGDA"] or "") <= prev_end:
             flags[i] = True
-        prev_pernr, prev_end = r["PERNR"], (r["ENDDA"] or "")
+        prev_series, prev_end = series, (r["ENDDA"] or "")
     return flags
+
+
+def shared_value_flags(infotype, rows):
+    """True for every row whose unique value (e.g. a username) is also used by
+    another employee. Compared ignoring case; blank values are left to the
+    mandatory-field check. Same result as the Spark window in engine_spark.py."""
+    rule = TABLES[infotype].get("unique")
+    if not rule or not rows:
+        return [False] * len(rows)
+    col, sub = rule["column"], rule["SUBTY"]
+    owners = {}
+    for r in rows:
+        if r.get("SUBTY") == sub and r.get(col):
+            owners.setdefault(r[col].lower(), set()).add(r["PERNR"])
+    return [r.get("SUBTY") == sub and bool(r.get(col)) and len(owners[r[col].lower()]) > 1 for r in rows]

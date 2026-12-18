@@ -38,7 +38,7 @@ GRANT USAGE ON SCHEMA public TO ms_loader, ms_reconciler, ms_auditor, ms_consult
 
 -- ---------------------------------------------------------------- loader
 GRANT INSERT, TRUNCATE ON emp_job, per_personal, per_address, emp_compensation,
-      emp_payment_info, emp_disability TO ms_loader;
+      emp_payment_info, emp_disability, per_communication TO ms_loader;
 GRANT SELECT, INSERT ON mig_batch, mig_manifest TO ms_loader;
 GRANT UPDATE (wrapped_dek, kek_id) ON mig_batch TO ms_loader;        -- key rotation only
 GRANT INSERT ON audit_log TO ms_loader;
@@ -46,7 +46,7 @@ GRANT USAGE ON SEQUENCE audit_log_id_seq TO ms_loader, ms_reconciler, ms_data_ow
 
 -- ---------------------------------------------------------------- reconciler
 GRANT SELECT ON emp_job, per_personal, per_address, emp_compensation,
-      emp_payment_info, emp_disability, mig_batch, mig_manifest TO ms_reconciler;
+      emp_payment_info, emp_disability, per_communication, mig_batch, mig_manifest TO ms_reconciler;
 GRANT INSERT, SELECT ON mig_recon TO ms_reconciler;
 GRANT UPDATE (status) ON mig_batch TO ms_reconciler;
 GRANT INSERT ON audit_log TO ms_reconciler;
@@ -60,7 +60,7 @@ GRANT SELECT (person_id, start_date, end_date, company_code, org_unit) ON emp_jo
 
 -- ---------------------------------------------------------------- data owners: their company only (RLS)
 GRANT SELECT ON emp_job, per_personal, per_address, emp_compensation,
-      emp_payment_info, emp_disability, ms_owner_scope, mig_batch, mig_recon TO ms_data_owner;
+      emp_payment_info, emp_disability, per_communication, ms_owner_scope, mig_batch, mig_recon TO ms_data_owner;
 GRANT UPDATE (status, approved_by, approved_at) ON mig_batch TO ms_data_owner;
 GRANT INSERT ON audit_log TO ms_data_owner;
 
@@ -71,12 +71,13 @@ ALTER TABLE per_address      ENABLE ROW LEVEL SECURITY;
 ALTER TABLE emp_compensation ENABLE ROW LEVEL SECURITY;
 ALTER TABLE emp_payment_info ENABLE ROW LEVEL SECURITY;
 ALTER TABLE emp_disability   ENABLE ROW LEVEL SECURITY;
+ALTER TABLE per_communication ENABLE ROW LEVEL SECURITY;
 
 DO $$
 DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['emp_job', 'per_personal', 'per_address', 'emp_compensation',
-                           'emp_payment_info', 'emp_disability'] LOOP
+                           'emp_payment_info', 'emp_disability', 'per_communication'] LOOP
     EXECUTE format('DROP POLICY IF EXISTS loader_all ON %I', t);
     EXECUTE format('CREATE POLICY loader_all ON %I FOR ALL TO ms_loader USING (true) WITH CHECK (true)', t);
     EXECUTE format('DROP POLICY IF EXISTS reconciler_read ON %I', t);

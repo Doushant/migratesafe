@@ -3,6 +3,7 @@
 Run:  python -m pytest -q tests        (no database or Spark needed)
 """
 import base64
+import csv
 import json
 import os
 import shutil
@@ -12,7 +13,8 @@ import pytest
 from cryptography.exceptions import InvalidTag
 
 from ms import canonical, crypto, merkle
-from ms.mapping import Context, iban_valid, overlap_flags, transform_row, logical_from_stored
+from ms.mapping import (Context, iban_valid, logical_from_stored, normalise_phone, overlap_flags,
+                        shared_value_flags, split_name_prefix, transform_row)
 
 
 # ---------------------------------------------------------------- canonical form
@@ -119,6 +121,83 @@ def test_overlap_flags_only_the_later_row():
     assert overlap_flags(rows) == [False, False, True, False]
 
 
+# ---------------------------------------------------------------- own migration rules
+@pytest.mark.parametrize("surname,expected", [
+    ("van der Berg", ("van der", "Berg")),          # longest prefix wins
+    ("van Dijk", ("van", "Dijk")),
+    ("De Vries", ("de", "Vries")),                   # case-insensitive, stored lower-case
+    ("ten Bosch", ("ten", "Bosch")),
+    ("Vandenberg", (None, "Vandenberg")),            # no space: part of the name, left alone
+    ("Devi", (None, "Devi")),
+    ("van", (None, "van")),                          # nothing after the prefix: left alone
+])
+def test_name_prefix_is_split_from_the_surname(surname, expected):
+    assert split_name_prefix(surname) == expected
+
+
+def test_name_prefix_rule_end_to_end():
+    ctx = Context("B", crypto.new_data_key(), os.urandom(32))
+    base = {"PERNR": "10000001", "BEGDA": "20200101", "ENDDA": "99991231", "VORNA": "Emma",
+            "GBDAT": "19900101", "GESCH": "2", "NATIO": "NL", "VORSW": ""}
+    ok, rec, _, _ = transform_row("PA0002", {**base, "NACHN": "van der Berg"}, ctx)
+    assert (rec["name_prefix"], rec["last_name"]) == ("van der", "Berg")
+    ok, rec, _, _ = transform_row("PA0002", {**base, "NACHN": "Berg", "VORSW": "VAN DER"}, ctx)
+    assert (rec["name_prefix"], rec["last_name"]) == ("van der", "Berg")     # already in SAP's own field
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("+230 5251 3344", "+23052513344"),
+    ("00230 5251 3344", "+23052513344"),            # 00 international prefix is accepted
+    ("+44 (0)7700-900123", "+447700900123"),         # the (0) trunk digit is dropped
+    ("+44 7700 900123", "+447700900123"),
+    ("5251 3344", None),                             # Mauritian number without +230
+    ("07700 900123", None),                          # UK national format
+    ("+0 1234567", None),                            # country codes never start with 0
+])
+def test_phone_needs_country_code(raw, expected):
+    assert normalise_phone(raw) == expected
+
+
+def test_phone_and_username_rows_map_and_unknown_subtype_is_refused():
+    ctx = Context("B", crypto.new_data_key(), os.urandom(32))
+    row = {"PERNR": "10000001", "BEGDA": "20200101", "ENDDA": "99991231"}
+    ok, rec, key, _ = transform_row("PA0105", {**row, "SUBTY": "0001", "USRID": "evandijk7"}, ctx)
+    assert rec["comm_type"] == "username" and rec["username"] == "evandijk7" and key.endswith("|username")
+    ok, rec, key, _ = transform_row("PA0105", {**row, "SUBTY": "9002", "USRID": "+230 5251 3344"}, ctx)
+    assert rec["phone_number_ct"].startswith("v1.") and key.endswith("|phone")
+    assert logical_from_stored("PA0105", rec, ctx.dek)["phone_number"] == "+23052513344"
+    assert transform_row("PA0105", {**row, "SUBTY": "9002", "USRID": "5251 3344"}, ctx) == \
+        ("bad", "phone_no_country_code")
+    assert transform_row("PA0105", {**row, "SUBTY": "0010", "USRID": "a@b.mu"}, ctx) == ("bad", "unmapped_subtype")
+
+
+def test_username_shared_by_two_employees_flags_both_ignoring_case():
+    rows = [{"PERNR": "1", "SUBTY": "0001", "USRID": "jsmith"},
+            {"PERNR": "2", "SUBTY": "0001", "USRID": "JSmith"},      # another employee, same name
+            {"PERNR": "3", "SUBTY": "0001", "USRID": "akhan"},
+            {"PERNR": "3", "SUBTY": "0001", "USRID": "akhan"},       # same employee twice: allowed here
+            {"PERNR": "4", "SUBTY": "9002", "USRID": "jsmith"}]      # other subtype: not a username
+    assert shared_value_flags("PA0105", rows) == [True, True, False, False, False]
+
+
+def test_username_and_phone_on_the_same_day_are_not_an_overlap():
+    rows = [{"PERNR": "1", "SUBTY": "0001", "BEGDA": "20200101", "ENDDA": "99991231", "USRID": "a"},
+            {"PERNR": "1", "SUBTY": "9002", "BEGDA": "20200101", "ENDDA": "99991231", "USRID": "+2305"}]
+    assert overlap_flags(rows, ["PERNR", "SUBTY"]) == [False, False]
+    assert overlap_flags(rows) == [False, True]                      # why the series key matters
+
+
+@pytest.mark.parametrize("amount,reason", [("0.00", "amount_out_of_range"),
+                                           ("-10.00", "amount_out_of_range"),
+                                           ("2500000.00", "amount_out_of_range"),
+                                           ("12x", "bad_amount")])
+def test_pay_amount_must_be_plausible(amount, reason):
+    ctx = Context("B", crypto.new_data_key(), os.urandom(32))
+    row = {"PERNR": "10000001", "BEGDA": "20200101", "ENDDA": "99991231",
+           "TRFGR": "G1", "BETRG": amount, "WAERS": "MUR"}
+    assert transform_row("PA0008", row, ctx) == ("bad", reason)
+
+
 # ---------------------------------------------------------------- end-to-end (pandas)
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
@@ -143,8 +222,15 @@ def test_etl_catches_every_injected_fault_and_manifest_detects_tampering(env):
     assert t["PA0006"]["duplicates_removed"] == inj["duplicate"]["PA0006"]
     assert t["PA0009"]["reasons"] == {"bad_iban": inj["bad_iban"]}
     assert t["PA0002"]["reasons"] == {"missing_NACHN": inj["missing_NACHN"]}
-    assert t["PA0008"]["reasons"] == {"overlapping_period": inj["overlapping_period"]}
+    assert t["PA0008"]["reasons"] == {"overlapping_period": inj["overlapping_period"],
+                                      "amount_out_of_range": inj["amount_out_of_range"]}
+    assert t["PA0105"]["reasons"] == {"phone_no_country_code": inj["phone_no_country_code"],
+                                      "duplicate_username": inj["duplicate_username"]}
     assert t["PA0006"]["quarantined"] == 0                    # whitespace is cleaned, not rejected
+    with open(out / "load" / "per_personal.csv", newline="") as f:
+        prefixes = sum(1 for r in csv.DictReader(f) if r["name_prefix"])
+    fixes = meta["corrections"]
+    assert prefixes == fixes["name_prefix_in_surname"] + fixes["name_prefix_in_VORSW"]
     ok, _, problems = verify_manifest(out, keys.verify_key())
     assert ok, problems
 

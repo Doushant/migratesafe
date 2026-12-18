@@ -5,16 +5,17 @@ open-ended 99991231), plus `_injected.json` listing every data fault that was
 deliberately injected. The ETL must catch exactly these faults; the tests check
 that it does.
 
-About 7 rows per employee: --employees 1500 ~ 10k rows, 15000 ~ 100k,
-150000 ~ 1M rows.
+About 13 rows per employee: --employees 1000 ~ 13k rows, 8000 ~ 100k,
+80000 ~ 1M rows.
 """
 import csv
 import json
 import random
+import re
 from datetime import date, timedelta
 from pathlib import Path
 
-from .mapping import OPEN_END, TABLES, iban_check_digits
+from .mapping import OPEN_END, TABLES, USERNAME_SUBTYPE, iban_check_digits, split_name_prefix
 
 FIRST = ["Aarav", "Amelia", "Anaya", "Arjun", "Ava", "Chloe", "Daniel", "Devika", "Elena", "Emma",
          "Ethan", "Fatima", "Grace", "Hannah", "Isaac", "Ishaan", "Jade", "Kavya", "Liam", "Lucas",
@@ -24,7 +25,15 @@ LAST = ["Appadoo", "Bhugun", "Brown", "Chen", "Dookun", "Dupont", "Evans", "Gope
         "Jones", "Khan", "Lam", "Leclerc", "Martin", "Moreau", "Naidoo", "Patel", "Ramdin",
         "Ramgoolam", "Seegoolam", "Singh", "Smith", "Taylor", "Thomas", "Wilson", "Wong", "Ally",
         "Beeharry", "Bernard", "Clarke", "Durand", "Hurry", "Jugnauth", "Lebon", "Mohit", "Nunkoo",
-        "Petit", "Roberts", "Sookun", "Walker"]
+        "Petit", "Roberts", "Sookun", "Walker",
+        # Dutch / Flemish surnames with a prefix (tussenvoegsel)
+        "van Dijk", "de Vries", "van der Berg", "van den Broek", "ten Bosch", "de Jong"]
+PHONE_SUBTYPE = "9002"          # client-specific phone subtype (see mapping.PHONE_SUBTYPES)
+PHONE_PLAN = {                  # country code, national trunk prefix, mobile number pattern
+    "MU": ("230", "", "5### ####"),
+    "GB": ("44", "0", "7### ######"),
+    "FR": ("33", "0", "6 ## ## ## ##"),
+}
 STREETS = ["Royal Road", "Main Street", "Church Lane", "Rue Desforges", "Avenue des Palmes",
            "Station Road", "High Street", "Coastal Road", "Rue Victoria", "Park Avenue"]
 COMPANIES = [  # code, currency, country, cities, weight
@@ -83,6 +92,18 @@ def _periods(rng, start, n):
     return out
 
 
+def _phone(rng, country, international=True):
+    cc, trunk, pattern = PHONE_PLAN[country]
+    number = "".join(str(rng.randint(0, 9)) if ch == "#" else ch for ch in pattern)
+    if not international:
+        return trunk + number                         # national format: no country code
+    return ("00" if rng.random() < 0.1 else "+") + cc + " " + number
+
+
+def _username(first, last, i):
+    return (first[0] + re.sub(r"[^a-z]", "", last.lower()) + str(i)).lower()
+
+
 def generate(employees, out_dir, seed=42, dirty=0.002):
     rng = random.Random(seed)
     out = Path(out_dir)
@@ -104,7 +125,11 @@ def generate(employees, out_dir, seed=42, dirty=0.002):
             rows["PA0001"].append([pernr, d(b), end(e), code, rng.choice(ORG_UNITS), rng.choice(POSITIONS)])
         for k, (b, e) in enumerate(_periods(rng, hire, rng.randint(1, 2))):
             ln = last if k == 0 else rng.choice(LAST)          # e.g. a name change
-            rows["PA0002"].append([pernr, d(b), end(e), ln, first, d(dob), gender, country])
+            prefix, rest = split_name_prefix(ln)
+            vorsw = ""
+            if prefix and rng.random() < 0.5:                  # half keyed correctly in VORSW
+                vorsw, ln = prefix, rest
+            rows["PA0002"].append([pernr, d(b), end(e), ln, first, d(dob), gender, country, vorsw])
         for b, e in _periods(rng, hire, rng.randint(1, 3)):
             ci = rng.randrange(len(cities))
             rows["PA0006"].append([pernr, d(b), end(e), "1", f"{rng.randint(1, 250)} {rng.choice(STREETS)}",
@@ -121,6 +146,9 @@ def generate(employees, out_dir, seed=42, dirty=0.002):
         if rng.random() < 0.05:
             rows["PA0004"].append([pernr, d(hire), OPEN_END, f"{rng.randint(1, 5):02d}",
                                    str(rng.choice([10, 20, 30, 50, 70, 100]))])
+        rows["PA0105"].append([pernr, d(hire), OPEN_END, USERNAME_SUBTYPE, _username(first, last, i)])
+        for b, e in _periods(rng, hire, rng.randint(1, 2)):   # a later period = a new number
+            rows["PA0105"].append([pernr, d(b), end(e), PHONE_SUBTYPE, _phone(rng, country)])
 
     injected = _inject_faults(rng, rows, dirty)
 
@@ -132,15 +160,20 @@ def generate(employees, out_dir, seed=42, dirty=0.002):
             w.writerow(spec["source"])
             w.writerows(rows[it])
         counts[it] = len(rows[it])
+    # not faults: surnames that still carry their prefix, which the ETL must move to its own field
+    in_surname = sum(1 for r in rows["PA0002"] if not r[8] and r[3] and split_name_prefix(r[3])[0])
     meta = {"employees": employees, "seed": seed, "dirty": dirty, "rows": counts,
-            "total_rows": sum(counts.values()), "injected": injected}
+            "total_rows": sum(counts.values()), "injected": injected,
+            "corrections": {"name_prefix_in_surname": in_surname,
+                            "name_prefix_in_VORSW": sum(1 for r in rows["PA0002"] if r[8] and r[3])}}
     (out / "_injected.json").write_text(json.dumps(meta, indent=2))
     return meta
 
 
 def _inject_faults(rng, rows, rate):
     """Inject known faults into distinct rows; return how many of each per table."""
-    inj = {"duplicate": {}, "bad_iban": 0, "missing_NACHN": 0, "overlapping_period": 0, "whitespace": 0}
+    inj = {"duplicate": {}, "bad_iban": 0, "missing_NACHN": 0, "overlapping_period": 0, "whitespace": 0,
+           "amount_out_of_range": 0, "phone_no_country_code": 0, "duplicate_username": 0}
     if rate <= 0:
         return inj
 
@@ -176,7 +209,31 @@ def _inject_faults(rng, rows, rate):
         r = rows["PA0008"][i]
         b = date(int(r[1][:4]), int(r[1][4:6]), int(r[1][6:])) + timedelta(days=1)
         rows["PA0008"].append([r[0], d(b), r[2], r[3], f"{float(r[4]) * 1.5:.2f}", r[5]])
+        used["PA0008"].add(len(rows["PA0008"]) - 1)           # never reuse the injected row
         inj["overlapping_period"] += 1
+    for k, i in enumerate(pick("PA0008", n("PA0008"), used["PA0008"])):   # zero or absurd pay
+        rows["PA0008"][i][4] = "0.00" if k % 2 == 0 else "2500000.00"
+        inj["amount_out_of_range"] += 1
+    phones = [i for i, r in enumerate(rows["PA0105"]) if r[3] != USERNAME_SUBTYPE]
+    for i in rng.sample(phones, min(n("PA0105") // 2 or 1, len(phones))):  # number without +country code
+        used["PA0105"].add(i)
+        r = rows["PA0105"][i]
+        intl = "+" + r[4][2:] if r[4].startswith("00") else r[4]
+        country = next(c for c, (cc, _, _) in PHONE_PLAN.items() if intl.startswith("+" + cc + " "))
+        r[4] = _phone(rng, country, international=False)
+        inj["phone_no_country_code"] += 1
+    users = [i for i, r in enumerate(rows["PA0105"]) if r[3] == USERNAME_SUBTYPE]
+    k = min(n("PA0105") // 2 or 1, len(users) // 2)
+    chosen = rng.sample(users, 2 * k)
+    for j, (a, b) in enumerate(zip(chosen[:k], chosen[k:])):  # b gets a's username (case may differ)
+        name = rows["PA0105"][a][4]
+        rows["PA0105"][b][4] = name.upper() if j % 2 else name
+    owners = {}
+    for r in rows["PA0105"]:
+        if r[3] == USERNAME_SUBTYPE:
+            owners.setdefault(r[4].lower(), set()).add(r[0])
+    inj["duplicate_username"] = sum(1 for r in rows["PA0105"]
+                                    if r[3] == USERNAME_SUBTYPE and len(owners[r[4].lower()]) > 1)
     for t in ("PA0001", "PA0006"):                                # exact duplicates
         k = n(t)
         for i in pick(t, k, used[t]):

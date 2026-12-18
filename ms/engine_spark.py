@@ -6,6 +6,8 @@ Same rules as the pandas engine; the per-row work is the same Python function
 What Spark adds:
   - reads the raw zone from HDFS (hdfs://localhost:9000/...) or local files
   - dropDuplicates + a window function (lag over PERNR) for the overlap rule
+  - a second window (distinct employees per lower-cased username) for the
+    unique-username rule, so the check runs across the whole extract
   - the transform runs in parallel over partitions (local[2] = two cores)
   - writes the curated zone as Parquet (to HDFS when MS_CURATED_URI is set)
 
@@ -21,7 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 from .etl import table_stats
-from .mapping import TABLES, stored_columns, transform_row
+from .mapping import TABLES, period_key, stored_columns, transform_row
 
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 
@@ -89,18 +91,30 @@ def process(input_dir, out, ctx, master=None):
         dedup = df.dropDuplicates().persist(StorageLevel.MEMORY_AND_DISK)
         duplicates = read - dedup.count()
 
-        order = ["PERNR", "BEGDA", "ENDDA"] + [c for c in cols if c not in ("PERNR", "BEGDA", "ENDDA")]
-        w = Window.partitionBy("PERNR").orderBy(*[F.col(c) for c in order])
+        series = period_key(it)
+        lead = series + ["BEGDA", "ENDDA"]
+        order = lead + [c for c in cols if c not in lead]
+        w = Window.partitionBy(*series).orderBy(*[F.col(c) for c in order])
         flagged = (dedup.withColumn("_prev_end", F.lag("ENDDA").over(w))
                         .withColumn("_overlap", F.coalesce(F.col("BEGDA") <= F.col("_prev_end"), F.lit(False))))
+        rule = spec.get("unique")
+        if rule:   # how many different employees use this value (same subtype, case ignored)
+            wu = Window.partitionBy(F.col("SUBTY"), F.lower(F.col(rule["column"])))
+            flagged = flagged.withColumn(
+                "_shared",
+                (F.col("SUBTY") == rule["SUBTY"]) & (F.col(rule["column"]) != "") &
+                (F.size(F.collect_set("PERNR").over(wu)) > 1))
+        else:
+            flagged = flagged.withColumn("_shared", F.lit(False))
 
         def run_partition(rows, it=it, stored=stored, cols=cols):
             c = bctx.value
             for r in rows:
                 d = r.asDict()
                 ov = bool(d.pop("_overlap"))
+                sh = bool(d.pop("_shared"))
                 d.pop("_prev_end", None)
-                res = transform_row(it, d, c, overlap=ov)
+                res = transform_row(it, d, c, overlap=ov, shared_username=sh)
                 if res[0] == "ok":
                     rec = res[1]
                     yield ("ok", None, res[2]) + tuple(rec.get(k) for k in stored) + (None,) * len(cols)

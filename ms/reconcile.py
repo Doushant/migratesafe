@@ -68,10 +68,12 @@ def reconcile(batch_dir, show=20):
         db.psql(SERVICE, "".join(script))
         for it, dest in files.items():
             table = TABLES[it]["target"]
+            key_field = TABLES[it].get("key_field")
             with open(dest, newline="", encoding="utf-8") as f:
                 for r in csv.DictReader(f):
                     r = {k: (v if v != "" else None) for k, v in r.items()}
-                    key = record_key(table, r["person_id"], r["start_date"])
+                    key = record_key(table, r["person_id"], r["start_date"],
+                                     r.get(key_field) if key_field else None)
                     try:
                         logical = logical_from_stored(it, r, dek)
                     except (InvalidTag, ValueError):

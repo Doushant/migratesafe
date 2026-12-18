@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS per_personal (
   start_date    date NOT NULL,
   end_date      date CHECK (end_date IS NULL OR end_date >= start_date),
   last_name     text NOT NULL,
+  name_prefix   text,                          -- van, van der, de ... (kept apart from the surname)
   first_name    text NOT NULL,
   date_of_birth date NOT NULL,
   gender        char(1) NOT NULL CHECK (gender IN ('M', 'F', 'U')),
@@ -123,6 +124,25 @@ CREATE TABLE IF NOT EXISTS emp_disability (            -- GDPR Art. 9 special ca
   batch_id             text NOT NULL REFERENCES mig_batch,
   PRIMARY KEY (person_id, start_date)
 );
+
+ALTER TABLE per_personal ADD COLUMN IF NOT EXISTS name_prefix text;   -- databases created before the rule
+
+CREATE TABLE IF NOT EXISTS per_communication (         -- SAP IT0105: username and phone
+  person_id        text NOT NULL,
+  start_date       date NOT NULL,
+  end_date         date CHECK (end_date IS NULL OR end_date >= start_date),
+  comm_type        text NOT NULL CHECK (comm_type IN ('username', 'phone')),
+  username         text,
+  phone_number_ct  text CHECK (phone_number_ct IS NULL OR phone_number_ct LIKE 'v1.%'),
+  rec_hash         text NOT NULL CHECK (rec_hash ~ '^[0-9a-f]{64}$'),
+  batch_id         text NOT NULL REFERENCES mig_batch,
+  PRIMARY KEY (person_id, start_date, comm_type),
+  CHECK ((comm_type = 'username') = (username IS NOT NULL)),
+  CHECK ((comm_type = 'phone') = (phone_number_ct IS NOT NULL))
+);
+-- second line of defence for the unique-username rule: one current holder per username
+CREATE UNIQUE INDEX IF NOT EXISTS per_communication_username
+  ON per_communication (lower(username)) WHERE comm_type = 'username' AND end_date IS NULL;
 
 -- which company codes each data-owner role may see (used by row-level security)
 CREATE TABLE IF NOT EXISTS ms_owner_scope (

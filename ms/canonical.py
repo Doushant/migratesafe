@@ -32,9 +32,14 @@ def record_hash(table, record):
     return hashlib.sha256(canonical_bytes(table, record)).hexdigest()
 
 
-def record_key(table, person_id, start_date):
-    """Stable identity of a record, used to sort leaves and to locate differences."""
-    return f"{table}|{person_id}|{start_date}"
+def record_key(table, person_id, start_date, extra=None):
+    """Stable identity of a record, used to sort leaves and to locate differences.
+
+    `extra` is the third key part for tables where one person can hold several
+    records starting on the same day (per_communication: one per comm_type).
+    """
+    key = f"{table}|{person_id}|{start_date}"
+    return key if extra is None else f"{key}|{extra}"
 
 
 def sha256_file(path, chunk=1 << 20):

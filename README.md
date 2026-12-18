@@ -13,7 +13,8 @@ Built and tested on a local VirtualBox Ubuntu VM, then deployed to an Azure VM.
 ```
 generate (SAP infotypes, seed 42, known faults)
   -> raw zone: HDFS (local VM) or private Blob -> HDFS (Azure)
-  -> Spark ETL: trim, de-duplicate, overlap check (window lag), validate (dates, IBAN mod-97),
+  -> Spark ETL: trim, de-duplicate, overlap check (window lag), unique usernames (window),
+       validate (dates, IBAN mod-97, phone country code, pay range), split surname prefixes,
        map SAP -> EC, PERNR -> HMAC pseudonym, SHA-256 per record, AES-256-GCM per field (AAD)
   -> curated zone (Parquet) + load files + quarantine + hashes.csv
   -> Merkle root -> Ed25519-signed manifest (data key wrapped by an RSA-3072 KEK: file or Key Vault)
@@ -40,7 +41,7 @@ Every command: `python -m ms --help`.
 
 | Command | Does |
 | --- | --- |
-| `generate --employees N` | synthetic extract (~11 rows per employee) with injected faults |
+| `generate --employees N` | synthetic extract (~13 rows per employee) with injected faults |
 | `etl --engine spark\|pandas --input DIR_or_hdfs://` | transform, hash, encrypt, sign |
 | `verify BATCH_DIR` | check signature, root, file digests, counts |
 | `load [--replace] BATCH_DIR` | verified, all-or-nothing load |
@@ -54,11 +55,28 @@ Every command: `python -m ms --help`.
 | `benchmark --tiers 1000,10000,90000` | pandas vs Spark scale test |
 | `mapreduce/run_profile.sh NAME BATCH_DIR` | Hadoop Streaming row count, cross-checked with the Spark manifest |
 
+## Migration rules from practice
+
+Rules added from SAP HCM -> Employee Central project experience (`ms/mapping.py`):
+
+| Rule | Infotype | Outcome |
+|---|---|---|
+| Surname prefix (van, van der, de, ten ...) typed into NACHN moves to its own field | PA0002 | corrected, `name_prefix` |
+| Phone numbers must carry the country code (E.164); `00` becomes `+`, `(0)` is dropped | PA0105, phone subtype | `phone_no_country_code` |
+| A username (subtype 0001) identifies exactly one employee, case ignored | PA0105 | `duplicate_username` (all rows sharing it) |
+| Subtypes without a mapping are refused, not guessed | PA0105 | `unmapped_subtype` |
+| Pay must be above 0 and at most 1,000,000 | PA0008 | `amount_out_of_range` |
+
+The phone subtype differs between clients (often a custom 9xxx subtype), so it is a setting:
+`MS_PHONE_SUBTYPES` (default `9002`, comma-separated). The database repeats the username rule as a
+unique index on current usernames.
+
 ## Configuration (environment)
 
 `MS_KEY_PROVIDER` local|azure · `MS_KEY_DIR` (default ~/migratesafe-keys) · `MS_KEK_PASS` ·
 `MS_WORK` (default ~/migratesafe-work) · `MS_KEYVAULT_URL`, `MS_KEYVAULT_KEY` (Azure) ·
-`MS_SPARK_MASTER` (local[2]) · `MS_SPARK_DRIVER_MEM` (2g) · `MS_CURATED_URI` (hdfs://...).
+`MS_SPARK_MASTER` (local[2]) · `MS_SPARK_DRIVER_MEM` (2g) · `MS_CURATED_URI` (hdfs://...) ·
+`MS_PHONE_SUBTYPES` (9002).
 Database connections use libpq service names from `~/.pg_service.conf`; passwords live only in
 `~/.pgpass` (mode 600). Nothing secret is in this repository.
 
